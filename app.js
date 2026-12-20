@@ -231,6 +231,7 @@
   let state = loadState();
   let hydrated = !remoteMode;
   let savedManagerState = null;
+  let managerReportRevision = null;
   let stateRevision = null;
   let savingCheckout = false;
   const pendingCheckoutKey = `${storageKey}.pendingCheckout`;
@@ -455,7 +456,10 @@
         await persistNow();
       }
       setLoginVisible(false);
-      if (appMode === "back-office") savedManagerState = state;
+      if (appMode === "back-office") {
+        savedManagerState = state;
+        managerReportRevision = null;
+      }
       setView(getAllowedViews()[0]);
       if (appMode === "register" && getPendingCheckout()?.order.storeId === state.selectedStoreId) {
         completeOrder();
@@ -641,16 +645,26 @@
     if (!remoteMode || !hydrated || document.hidden || savingCheckout) return;
     const revision = stateRevision;
     try {
-      const data = await api("/api/state");
+      // Reports can be newer than unsaved edits. Never use the report
+      // revision as permission to overwrite the manager's working copy.
+      const known = appMode === "back-office" ? managerReportRevision : revision;
+      const data = await api("/api/state", known ? {
+        headers: { "x-vedrix-revision": known },
+        cache: "no-store",
+      } : { cache: "no-store" });
       if (savingCheckout || revision !== stateRevision) return;
       if (appMode === "back-office") {
-        savedManagerState = data.state;
+        if (known !== managerReportRevision) return;
+        if (!data.unchanged) {
+          savedManagerState = data.state;
+          managerReportRevision = data.revision;
+        }
         renderDashboard();
         renderOrders();
         renderReports();
         return;
       }
-      if (saveTimer) return;
+      if (data.unchanged || saveTimer) return;
       stateRevision = data.revision;
       const selectedStoreId = data.session?.storeId || state.selectedStoreId;
       const cart = state.cart;

@@ -247,13 +247,27 @@ async function supabaseRequest(pathname, options = {}) {
       ...(options.headers || {})
     }
   });
+  if (response.status === 402) {
+    // Expose only known categories, never raw provider errors or credentials.
+    const body = await response.text().catch(() => "");
+    const reasons = [];
+    if (/exceed(?:ed)?_(?:cached_)?egress_quota/i.test(body)) reasons.push("data transfer limit");
+    if (/exceed(?:ed)?_(?:db|storage)_size_quota/i.test(body)) reasons.push("storage limit");
+    if (/overdue_payment/i.test(body)) reasons.push("overdue invoice");
+    const cause = reasons.length ? " (" + reasons.join(", ") + ")" : "";
+    throw Object.assign(new Error("Supabase access restricted (402)" + cause +
+      ". Ask the manager to check Usage and Billing."), { status: 503 });
+  }
   if (!response.ok) throw new Error(`Supabase storage request failed (${response.status})`);
   return response;
 }
 
 let localRevision = crypto.randomUUID();
+// Never use a cached snapshot without checking its revision with the database.
+// Cache a string, since each checkout mutates its own copy before the CAS write.
+let snapshot;
 
-async function readDb() {
+async function readDb(known) {
   if (!supabaseEnabled) {
     if (persistentStorageRequired) {
       throw new Error("Persistent storage is not configured. Add SUPABASE_SERVICE_ROLE_KEY in Render before using Vedrix POS.");
@@ -261,11 +275,20 @@ async function readDb() {
     return { state: readDbFile(), revision: localRevision };
   }
 
+  if (known || snapshot) {
+    const check = await supabaseRequest("/rest/v1/pos_state?id=eq.primary&select=updated_at");
+    const revision = (await check.json())[0]?.updated_at;
+    if (revision && known === revision) return { unchanged: true, revision };
+    if (revision && snapshot?.revision === revision) {
+      return { state: normalizeDb(JSON.parse(snapshot.json)), revision };
+    }
+  }
   const response = await supabaseRequest("/rest/v1/pos_state?id=eq.primary&select=state,updated_at");
   const rows = await response.json();
   if (!rows[0]?.state || !rows[0]?.updated_at) {
     throw new Error("The primary Supabase state is missing. Check persistent storage before accepting orders.");
   }
+  snapshot = { json: JSON.stringify(rows[0].state), revision: rows[0].updated_at };
   return { state: normalizeDb(rows[0].state), revision: rows[0].updated_at };
 }
 
@@ -285,7 +308,9 @@ async function writeDb(db, revision) {
     body: JSON.stringify({ state: db, updated_at: updatedAt })
   });
   const rows = await response.json();
-  return rows[0]?.updated_at || null;
+  const saved = rows[0]?.updated_at;
+  if (saved) snapshot = { json: JSON.stringify(db), revision: saved };
+  return saved || null;
 }
 
 async function recordOrder(req, res, session) {
@@ -304,6 +329,11 @@ async function recordOrder(req, res, session) {
     const { state, revision } = await readDb();
     const existing = state.orders.find((saved) => saved.checkoutId === order.checkoutId && saved.storeId === order.storeId);
     if (existing) return sendJson(res, 200, { order: existing, state, revision });
+    // An older checkout ID could already be in the archive. Leave the
+    // ticket pending for manager reconciliation instead of selling it twice.
+    if (Date.parse(order.createdAt) < Date.now() - 15 * 86400000) {
+      return sendJson(res, 409, { message: "This ticket is over 15 days old. Check the archive with a manager before recording the sale." });
+    }
     if (!state.stores.some((store) => store.id === order.storeId)) {
       return sendJson(res, 409, { message: "The order’s store is no longer available." });
     }
@@ -416,8 +446,12 @@ async function handleApi(req, res, url) {
   }
 
   if (req.method === "GET" && url.pathname === "/api/state") {
+    res.setHeader("Cache-Control", "private, no-store");
+    const known = req.headers["x-vedrix-revision"];
+    const result = await readDb(known);
+    if (result.unchanged) return sendJson(res, 200, { ok: true, ...result });
     const session = getSession(req);
-    sendJson(res, 200, { ok: true, ...await readDb(), session: { role: session?.role, storeId: session?.storeId, cashierName: session?.cashierName || "Cashier 1" } });
+    sendJson(res, 200, { ok: true, ...result, session: { role: session?.role, storeId: session?.storeId, cashierName: session?.cashierName || "Cashier 1" } });
     return;
   }
 
@@ -490,7 +524,6 @@ const server = http.createServer((req, res) => {
 
 server.listen(port, "0.0.0.0", () => {
   console.log(`POS Project is running at http://localhost:${port}`);
-  console.log(`PIN: ${posPin}`);
   getLocalAddresses().forEach((address) => {
     console.log(`Same Wi-Fi device: http://${address}:${port}`);
   });
