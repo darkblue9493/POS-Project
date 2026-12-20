@@ -5,6 +5,9 @@ const os = require("os");
 const crypto = require("crypto");
 
 const root = __dirname;
+const backend = process.env.VEDRIX_BACKEND || "default";
+if (!["default","d1"].includes(backend)) throw Error("Unknown VEDRIX_BACKEND");
+const d1 = backend === "d1" ? require("./vedrix-d1.js") : null;
 let dataDir = process.env.DATA_DIR || path.join(root, "data");
 let dbPath = path.join(dataDir, "pos-db.json");
 const supabaseUrl = String(process.env.SUPABASE_URL || "").replace(/\/+$/, "");
@@ -268,6 +271,11 @@ let localRevision = crypto.randomUUID();
 let snapshot;
 
 async function readDb(known) {
+  if (d1) {
+    const result = await d1.read(known);
+    if (!result.unchanged) result.state = normalizeDb(result.state);
+    return result;
+  }
   if (!supabaseEnabled) {
     if (persistentStorageRequired) {
       throw new Error("Persistent storage is not configured. Add SUPABASE_SERVICE_ROLE_KEY in Render before using Vedrix POS.");
@@ -293,6 +301,7 @@ async function readDb(known) {
 }
 
 async function writeDb(db, revision) {
+  if (d1) return d1.write(db,revision);
   if (!supabaseEnabled) {
     if (revision !== localRevision) return null;
     writeDbFile(db);
@@ -361,6 +370,10 @@ async function recordOrder(req, res, session) {
 
 async function handleApi(req, res, url) {
   if (req.method === "GET" && url.pathname === "/api/storage-status") {
+    if (d1) {
+      await d1.read();
+      return sendJson(res, 200, {ok:true, persistent:true, backend:"Cloudflare D1", readAccess:true});
+    }
     if (!supabaseEnabled) {
       sendJson(res, 503, { ok: false, persistent: false, message: "SUPABASE_SERVICE_ROLE_KEY is missing." });
       return;
@@ -508,7 +521,11 @@ const server = http.createServer((req, res) => {
   const pathname = decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname);
   const requested = path.normalize(path.join(root, pathname));
 
-  if (!requested.startsWith(root)) {
+  const relative = path.relative(root, requested);
+  if (relative.startsWith("..") || path.isAbsolute(relative) ||
+      relative.split(path.sep).some(segment => segment.startsWith(".")) ||
+      /^(?:server\.js|vedrix-d1\.js|import-vedrix\.cjs|data(?:[\\/]|$))/i.test(relative) ||
+      /\.(?:csv|sql|env|db|sqlite|sqlite3|bak)$/i.test(relative)) {
     send(res, 403, "Forbidden");
     return;
   }
