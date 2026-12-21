@@ -316,28 +316,87 @@
           <section class="retention-panel manager-only" aria-labelledby="retentionTitle">
             <div>
               <p class="eyebrow">Manager only</p>
-              <h3 id="retentionTitle">Delete old sales data</h3>
-              <p>Deletes completed receipts only. Stores, menu items, inventory, cashiers, and settings stay unchanged.</p>
+              <h3 id="retentionTitle">Archive old sales data</h3>
+              <p>Moves completed receipts to Historical sales. Nothing is deleted: archived receipts stay available below and can be recovered. Stores, menu items, inventory, cashiers, and settings stay unchanged.</p>
             </div>
             <div class="retention-controls">
               <label>
-                <span>Delete</span>
-                <select id="purgeMode">
+                <span>Archive</span>
+                <select id="archiveMode">
                   <option value="before">All receipts before a date</option>
                   <option value="month">Receipts in one month</option>
                 </select>
               </label>
-              <label id="purgeBeforeLabel">
+              <label id="archiveBeforeLabel">
                 <span>Before</span>
-                <input id="purgeBeforeDate" type="date" />
+                <input id="archiveBeforeDate" type="date" />
               </label>
-              <label id="purgeMonthLabel" hidden>
+              <label id="archiveMonthLabel" hidden>
                 <span>Month</span>
-                <input id="purgeMonth" type="month" />
+                <input id="archiveMonth" type="month" />
               </label>
-              <button class="secondary-button danger-button" id="deleteOldOrdersButton" type="button" disabled>Delete 0 receipts</button>
+              <button class="secondary-button" id="archiveOldOrdersButton" type="button" disabled>Archive 0 receipts</button>
             </div>
-            <p class="retention-preview" id="purgePreview">Choose a date or month to review matching receipts.</p>
+            <p class="retention-preview" id="archivePreview">Choose a date or month to review matching receipts.</p>
+          </section>
+          <section class="history-panel manager-only" aria-labelledby="historyTitle">
+            <div class="history-heading">
+              <div>
+                <p class="eyebrow">Manager only</p>
+                <h3 id="historyTitle">Historical sales</h3>
+                <p>Archived receipts. Search, export, view details, or recover a receipt back into active orders.</p>
+              </div>
+              <button class="secondary-button" id="historyExportButton" type="button">Export CSV</button>
+            </div>
+            <div class="history-controls">
+              <label>
+                <span>From</span>
+                <input id="historyFromDate" type="date" />
+              </label>
+              <label>
+                <span>To</span>
+                <input id="historyToDate" type="date" />
+              </label>
+              <label>
+                <span>Store</span>
+                <select id="historyStoreSelect"></select>
+              </label>
+              <label>
+                <span>Search</span>
+                <input id="historySearchInput" type="search" placeholder="Order, customer, item…" />
+              </label>
+              <label>
+                <span>Per page</span>
+                <select id="historyPageSizeSelect">
+                  <option value="10">10</option>
+                  <option value="25" selected>25</option>
+                  <option value="50">50</option>
+                </select>
+              </label>
+              <button class="primary-button" id="historySearchButton" type="button">Search</button>
+            </div>
+            <p class="history-status" id="historyStatus" role="status">Open this section to load archived receipts.</p>
+            <div class="orders-table-wrap">
+              <table class="orders-table history-table">
+                <thead>
+                  <tr>
+                    <th>Order</th>
+                    <th>Customer</th>
+                    <th>Store</th>
+                    <th>Payment</th>
+                    <th>Total</th>
+                    <th>Date and time</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="historyTableBody"></tbody>
+              </table>
+            </div>
+            <div class="history-pagination">
+              <button class="secondary-button" id="historyPrevButton" type="button" disabled>Previous</button>
+              <span id="historyPageLabel">Page 1 of 1</span>
+              <button class="secondary-button" id="historyNextButton" type="button" disabled>Next</button>
+            </div>
           </section>
         </section>
 
@@ -397,7 +456,7 @@
             <div>
               <p class="eyebrow">Configuration</p>
               <h2>Control center</h2>
-              <p class="configuration-description">Manage the selected store below. Store creation and deletion stay available for your whole organization.</p>
+              <p class="configuration-description">Manage the selected store below. Store creation and deactivation stay available for your whole organization.</p>
             </div>
           </header>
           <div class="configuration-tabs" role="tablist" aria-label="Configuration sections">
@@ -447,7 +506,7 @@
             </div>
           </section>
           <section class="configuration-group" data-configuration-panel="organization" hidden>
-            <div class="configuration-group-heading"><span>Organization stores</span><p>Create, open, edit, secure, or permanently delete a store.</p></div>
+            <div class="configuration-group-heading"><span>Organization stores</span><p>Create, open, edit, secure, deactivate, or reactivate a store. Deactivating keeps its orders, items, registers, and cashiers.</p></div>
           <form class="settings-form" id="storeForm">
             <label>
               <span>New store name</span>
@@ -519,6 +578,14 @@
         <button class="secondary-button" id="printReceiptButton" type="button">Print</button>
         <button class="secondary-button" id="shareReceiptButton" type="button">Send full receipt</button>
         <button class="primary-button" id="closeReceiptButton" type="button">Done</button>
+      </div>
+    </dialog>
+
+    <dialog id="historyDetailDialog">
+      <div class="receipt" id="historyDetailContent"></div>
+      <div class="dialog-actions">
+        <button class="secondary-button" id="historyDetailRecoverButton" type="button">Recover order</button>
+        <button class="primary-button" id="historyDetailCloseButton" type="button">Done</button>
       </div>
     </dialog>
 

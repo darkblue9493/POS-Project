@@ -3,7 +3,13 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "start": "node server.js"
+    "archive:import-supabase": "node scripts/import-supabase-archive.cjs",
+    "backup:daily": "node scripts/backup-daily.cjs",
+    "backup:decrypt": "node scripts/backup-decrypt.cjs",
+    "backup:export": "node scripts/backup-export.cjs",
+    "backup:restore-d1": "node scripts/backup-restore-d1.cjs",
+    "start": "node server.js",
+    "test": "node --test tests/*.test.cjs"
   },
   "engines": {
     "node": ">=20"

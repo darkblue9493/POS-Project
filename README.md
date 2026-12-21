@@ -24,7 +24,7 @@ To use it anywhere:
 3. In your Supabase SQL Editor, run [`supabase/schema.sql`](supabase/schema.sql) once.
 4. Set `SUPABASE_URL` to your project URL and add `SUPABASE_SERVICE_ROLE_KEY` as a secret. The service-role key stays on the Node server and is never sent to a browser. In Supabase, copy it from **Project Settings → API → service_role**; in Render, add it under **Environment → Add Environment Variable**.
 5. Set `REGISTER_PIN` to the PIN cashiers use.
-6. Set `BACK_OFFICE_PIN` to the manager/back-office PIN. It defaults to `4415` when this variable is not set.
+6. Set `BACK_OFFICE_PIN` to the manager/back-office PIN. There is **no default**: if this variable is not set, back-office sign-in is disabled (the server returns 503) until it is set. Choose a non-default PIN, distinct from every register/store PIN.
 7. Open the live website address from any register, tablet, or phone.
 
 The included `render.yaml` includes the Supabase project URL. Add the service-role key in Render's Environment settings to make Supabase the persistent shared store. The hosted app refuses to run without working persistent storage, so a configuration issue is visible before it can cause data loss.
@@ -71,3 +71,45 @@ Not included yet:
 - DoorDash/Olo/Toast/Square integrations
 - Employee logins
 - Kitchen printer routing
+
+## Storage backends, backup, and tests
+
+By default the hosted app uses Supabase (`SUPABASE_URL` +
+`SUPABASE_SERVICE_ROLE_KEY`). An opt-in Cloudflare D1 backend is available:
+`render.yaml` declares `VEDRIX_BACKEND`, `CF_ACCOUNT_ID`,
+`CF_D1_DATABASE_ID` and `CF_D1_TOKEN` as `sync: false` (values are entered
+in Render, never stored in this repo). Leave `VEDRIX_BACKEND` unset to stay
+on Supabase; set it to `d1` only as part of the cutover in
+[`D1-MIGRATION.md`](D1-MIGRATION.md), which also covers backup, archive
+import, reconciliation counts, rollback, and costs. Keep Supabase
+configured as the recovery source after switching.
+
+Backup/restore/archive tools (Node built-ins only, credentials only via a
+private env file outside the repo; plain backup files contain business data
+and may contain legacy plaintext PINs — keep them encrypted and off-repo.
+The encrypted daily backup strips plaintext PINs before sealing, preserving
+`pinHash` values, so its decrypted form verifies and restores directly):
+
+```sh
+node --env-file=/private/vedrix.env scripts/backup-export.cjs --source supabase --out /private/backup.json
+node --env-file=/private/vedrix.env scripts/backup-export.cjs --source d1 --out /private/backup.json
+node --env-file=/private/vedrix.env scripts/backup-decrypt.cjs --in /private/backup.enc.json --out /private/backup.json
+node --env-file=/private/vedrix.env scripts/backup-restore-d1.cjs --in /private/backup.json --confirm-isolated-target
+node --env-file=/private/vedrix.env scripts/import-supabase-archive.cjs --in /private/backup.json          # dry run
+node --env-file=/private/vedrix.env scripts/import-supabase-archive.cjs --in /private/backup.json --apply  # write
+```
+
+The scheduled encrypted backup (`.github/workflows/vedrix-backup.yml`) and
+the decrypt-and-restore runbook are in
+[`D1-MIGRATION.md`](D1-MIGRATION.md#encrypted-daily-backup-decrypt-and-restore).
+
+Restore refuses to overwrite a differing database and archive import is
+idempotent, so re-running either is safe; restore only into an isolated D1,
+never over the live register database.
+
+Tests (Node 22.13+, isolated: in-memory SQLite D1 simulator, fake Supabase,
+throwaway local `DATA_DIR`; no production access):
+
+```sh
+npm test
+```

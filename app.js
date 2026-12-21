@@ -7,7 +7,7 @@
   const defaultState = {
     menuVersion: "thomaston-raceway-2026-06-27",
     stores: [
-      { id: "thomaston-raceway", name: "Thomaston Raceway", address: "", pin: "1234" },
+      { id: "thomaston-raceway", name: "Thomaston Raceway", address: "", active: true },
     ],
     registers: [
       { id: "main-register", name: "Main Register", storeId: "thomaston-raceway" },
@@ -29,6 +29,7 @@
     activeCouponCode: "",
     cart: [],
     orders: [],
+    archivedOrders: [],
     waste: [],
     coupons: [],
     items: [
@@ -164,13 +165,29 @@
     cancelWasteButton: document.getElementById("cancelWasteButton"),
     ordersTableBody: document.getElementById("ordersTableBody"),
     exportOrdersButton: document.getElementById("exportOrdersButton"),
-    purgeMode: document.getElementById("purgeMode"),
-    purgeBeforeLabel: document.getElementById("purgeBeforeLabel"),
-    purgeBeforeDate: document.getElementById("purgeBeforeDate"),
-    purgeMonthLabel: document.getElementById("purgeMonthLabel"),
-    purgeMonth: document.getElementById("purgeMonth"),
-    purgePreview: document.getElementById("purgePreview"),
-    deleteOldOrdersButton: document.getElementById("deleteOldOrdersButton"),
+    archiveMode: document.getElementById("archiveMode"),
+    archiveBeforeLabel: document.getElementById("archiveBeforeLabel"),
+    archiveBeforeDate: document.getElementById("archiveBeforeDate"),
+    archiveMonthLabel: document.getElementById("archiveMonthLabel"),
+    archiveMonth: document.getElementById("archiveMonth"),
+    archivePreview: document.getElementById("archivePreview"),
+    archiveOldOrdersButton: document.getElementById("archiveOldOrdersButton"),
+    historyFromDate: document.getElementById("historyFromDate"),
+    historyToDate: document.getElementById("historyToDate"),
+    historyStoreSelect: document.getElementById("historyStoreSelect"),
+    historySearchInput: document.getElementById("historySearchInput"),
+    historyPageSizeSelect: document.getElementById("historyPageSizeSelect"),
+    historySearchButton: document.getElementById("historySearchButton"),
+    historyExportButton: document.getElementById("historyExportButton"),
+    historyStatus: document.getElementById("historyStatus"),
+    historyTableBody: document.getElementById("historyTableBody"),
+    historyPrevButton: document.getElementById("historyPrevButton"),
+    historyNextButton: document.getElementById("historyNextButton"),
+    historyPageLabel: document.getElementById("historyPageLabel"),
+    historyDetailDialog: document.getElementById("historyDetailDialog"),
+    historyDetailContent: document.getElementById("historyDetailContent"),
+    historyDetailRecoverButton: document.getElementById("historyDetailRecoverButton"),
+    historyDetailCloseButton: document.getElementById("historyDetailCloseButton"),
     itemForm: document.getElementById("itemForm"),
     itemEditId: document.getElementById("itemEditId"),
     itemNameInput: document.getElementById("itemNameInput"),
@@ -244,6 +261,11 @@
   let registerAudioContext = null;
   let sleepTimer = null;
   let registerSleeping = false;
+  // PINs are hashed and owned by the server; it never returns them. The only
+  // PIN values this client may compare are ones typed during this session,
+  // kept here (never persisted) purely for duplicate checks.
+  const sessionKnownPins = new Map();
+  const historyState = { page: 1, pageSize: 25, total: 0, totalPages: 1, orders: [], loaded: false, requestSeq: 0, detailOrder: null, storeFilterTouched: false };
   const sleepAfterMs = 30 * 60 * 1000;
 
   function getAppMode() {
@@ -340,10 +362,12 @@
       if (!saved) return structuredClone(defaultState);
       const merged = saved ? { ...defaultState, ...saved, settings: { ...defaultState.settings, ...saved.settings } } : structuredClone(defaultState);
       merged.stores = Array.isArray(merged.stores) && merged.stores.length ? merged.stores : defaultState.stores;
-      merged.stores = merged.stores.map((store) => ({ ...store, pin: String(store.pin || "1234") }));
+      merged.stores = merged.stores.map((store) => ({ ...store, active: store.active !== false }));
       merged.registers = Array.isArray(merged.registers) && merged.registers.length ? merged.registers : defaultState.registers;
       merged.promotions = Array.isArray(merged.promotions) ? merged.promotions : [];
-      merged.users = Array.isArray(merged.users) ? merged.users : [];
+      merged.users = (Array.isArray(merged.users) ? merged.users : []).map(({pin,pinHash,...u})=>u);
+      merged.stores = merged.stores.map(({pin,pinHash,...s})=>s);
+      merged.archivedOrders = Array.isArray(merged.archivedOrders) ? merged.archivedOrders : [];
       merged.waste = Array.isArray(merged.waste) ? merged.waste : [];
       merged.coupons = Array.isArray(merged.coupons) ? merged.coupons : [];
       merged.selectedStoreId = merged.selectedStoreId || merged.stores[0].id;
@@ -378,18 +402,18 @@
 
   function hasOnlyBaselineStores(stores) {
     return Array.isArray(stores) && stores.length === 1 && stores[0].id === defaultState.stores[0].id &&
-      stores[0].name === defaultState.stores[0].name && String(stores[0].address || "") === "" && String(stores[0].pin || "1234") === "1234" &&
-      !Object.entries(stores[0]).some(([key, value]) => !["id", "name", "address", "pin"].includes(key) && value !== undefined && value !== null && value !== "");
+      stores[0].name === defaultState.stores[0].name && String(stores[0].address || "") === "" && stores[0].active !== false &&
+      !Object.entries(stores[0]).some(([key, value]) => !["id", "name", "address", "active"].includes(key) && value !== undefined && value !== null && value !== "");
   }
 
   function hasBusinessData(saved) {
     if (!saved) return false;
-    if ((saved.orders || []).length || (saved.waste || []).length || (saved.coupons || []).length || (saved.users || []).length || (saved.promotions || []).length) return true;
+    if ((saved.orders || []).length || (saved.archivedOrders || []).length || (saved.waste || []).length || (saved.coupons || []).length || (saved.users || []).length || (saved.promotions || []).length) return true;
     return !hasOnlyBaselineItems(saved.items) || !hasOnlyBaselineStores(saved.stores) || JSON.stringify(saved.settings || {}) !== JSON.stringify(defaultState.settings);
   }
 
   function isPristineBusinessState(saved) {
-    return !saved || (!((saved.orders || []).length) && !((saved.waste || []).length) && !((saved.coupons || []).length) && !((saved.users || []).length) && !((saved.promotions || []).length) &&
+    return !saved || (!((saved.orders || []).length) && !((saved.archivedOrders || []).length) && !((saved.waste || []).length) && !((saved.coupons || []).length) && !((saved.users || []).length) && !((saved.promotions || []).length) &&
       hasOnlyBaselineItems(saved.items) && hasOnlyBaselineStores(saved.stores) && JSON.stringify(saved.settings || {}) === JSON.stringify(defaultState.settings));
   }
 
@@ -400,7 +424,10 @@
         const missing = getCachedReceipts();
         if (missing.length) localStorage.setItem(receiptBackupKey, JSON.stringify(missing));
       }
-      localStorage.setItem(storageKey, JSON.stringify(state));
+      const cacheable = remoteMode
+        ? { ...state, stores: state.stores.map(({ pin, pinHash, ...store }) => store), users: state.users.map(({ pin, pinHash, ...user }) => user) }
+        : state;
+      localStorage.setItem(storageKey, JSON.stringify(cacheable));
     } catch (error) {
       // Shared orders are saved by the server even if this device's cache is full.
       if (!remoteMode) throw error;
@@ -455,6 +482,7 @@
         // cached on this POS device instead of replacing it with starter data.
         await persistNow();
       }
+      await recoverCachedReceiptsToServer();
       setLoginVisible(false);
       if (appMode === "back-office") {
         savedManagerState = state;
@@ -468,6 +496,18 @@
       setLoginVisible(true);
       elements.loginMessage.textContent = error.message === "Login required" ? "" : error.message;
     }
+  }
+
+
+  async function recoverCachedReceiptsToServer(){
+    if(!remoteMode) return;
+    try{
+      const missing=getCachedReceipts();
+      if(!missing.length) return;
+      const result=await api("/api/recover-receipts",{method:"POST",body:JSON.stringify({orders:missing})});
+      if(!result.rejected?.length){ localStorage.removeItem(receiptBackupKey); originalCachedOrders.length=0; }
+      if(result.revision) stateRevision=result.revision;
+    }catch(e){ /* keep device backup; export button remains available */ }
   }
 
   async function saveRemoteState() {
@@ -486,22 +526,43 @@
           nextOrderNumber: state.nextOrderNumber,
           items: state.items,
           orders: state.orders,
+          archivedOrders: state.archivedOrders,
           waste: state.waste,
           coupons: state.coupons,
         }),
       });
       stateRevision = saved.revision;
       if (appMode === "back-office") await refreshRemoteState();
+      return true;
     } catch (error) {
       elements.modeLabel.textContent = `Save failed: ${error.message}`;
+      return false;
     }
   }
 
   async function persistNow() {
-    if (!remoteMode || !hydrated) return;
+    if (!remoteMode || !hydrated) return true;
     clearTimeout(saveTimer);
     saveTimer = null;
-    await saveRemoteState();
+    return saveRemoteState();
+  }
+
+  function pinUsedInSession(pin, exceptKey) {
+    return [...sessionKnownPins.entries()].some(([key, known]) => key !== exceptKey && known === pin);
+  }
+
+  // Send a newly typed PIN once via the state PUT (the server hashes it),
+  // then drop the plaintext from local state so it is never kept or resent.
+  async function saveNewPin(owner, ownerKey, pin) {
+    owner.pin = pin;
+    render();
+    const saved = await persistNow();
+    if (saved) {
+      sessionKnownPins.set(ownerKey, pin);
+      if (remoteMode) delete owner.pin;
+      cacheState();
+    }
+    return saved;
   }
 
   function uid(prefix) {
@@ -601,6 +662,7 @@
     elements.tabs.forEach((tab) => tab.classList.toggle("active", tab.dataset.view === targetView));
     elements.views.forEach((view) => view.classList.toggle("active", view.id === `${targetView}View`));
     render(true);
+    if (targetView === "orders" && appMode === "back-office" && hydrated) loadHistory();
   }
 
   function render(skipSave = false) {
@@ -637,7 +699,8 @@
     renderPromotions();
     renderDashboard();
     renderReports();
-    renderPurgePreview();
+    renderArchivePreview();
+    renderHistoryStoreOptions();
     if (!skipSave) saveState();
   }
 
@@ -700,6 +763,7 @@
     if (!Array.isArray(state.users)) {
       state.users = [];
     }
+    if (!Array.isArray(state.archivedOrders)) state.archivedOrders = [];
     if (!Array.isArray(state.waste)) state.waste = [];
     if (!Array.isArray(state.coupons)) state.coupons = [];
     if (!state.selectedStoreId || !state.stores.some((store) => store.id === state.selectedStoreId)) {
@@ -737,7 +801,7 @@
     state.stores.forEach((store) => {
       const option = document.createElement("option");
       option.value = store.id;
-      option.textContent = store.name;
+      option.textContent = store.active === false ? `${store.name} (inactive)` : store.name;
       option.selected = store.id === state.selectedStoreId;
       elements.storeSelect.appendChild(option);
     });
@@ -758,20 +822,22 @@
       const row = document.createElement("div");
       row.className = "item-list-row store-list-row";
       const cashiers = state.users.filter((user) => user.storeId === store.id);
+      const inactive = store.active === false;
       row.innerHTML = `
         <div>
-          <strong>${escapeHtml(store.name)}</strong>
+          <strong>${escapeHtml(store.name)}${inactive ? ' <span class="store-inactive-badge">Inactive</span>' : ""}</strong>
           <div class="line-meta">${escapeHtml(store.address || "No address")} / ${escapeHtml(getAbsoluteStoreRegisterLink(store))}</div>
           <div class="line-meta">Cashiers: ${cashiers.length ? escapeHtml(cashiers.map((user) => user.name).join(", ")) : "None yet"}</div>
+          ${inactive ? '<div class="line-meta">Deactivated — orders, items, registers, and cashiers are kept.</div>' : ""}
         </div>
-        <a class="secondary-button link-button" href="${getStoreRegisterLink(store)}">Open</a>
+        ${inactive ? '<span class="secondary-button link-button" aria-disabled="true">Open</span>' : `<a class="secondary-button link-button" href="${getStoreRegisterLink(store)}">Open</a>`}
         <button class="secondary-button" type="button" data-action="edit">Edit</button>
         <button class="secondary-button" type="button" data-action="pin">Change PIN</button>
-        <button class="secondary-button danger-button" type="button" data-action="delete">Delete</button>
+        <button class="secondary-button${inactive ? "" : " danger-button"}" type="button" data-action="toggle-active">${inactive ? "Reactivate" : "Deactivate"}</button>
       `;
       row.querySelector('[data-action="edit"]').addEventListener("click", () => editStore(store.id));
       row.querySelector('[data-action="pin"]').addEventListener("click", () => changeStorePin(store.id));
-      row.querySelector('[data-action="delete"]').addEventListener("click", () => deleteStore(store.id));
+      row.querySelector('[data-action="toggle-active"]').addEventListener("click", () => toggleStoreActive(store.id));
       elements.storeList.appendChild(row);
     });
   }
@@ -794,52 +860,47 @@
     await persistNow();
   }
 
-  function changeStorePin(storeId) {
+  async function changeStorePin(storeId) {
     const store = state.stores.find((candidate) => candidate.id === storeId);
     if (!store) return;
-    const currentPin = window.prompt(`Enter current PIN for ${store.name}`);
-    if (currentPin !== String(store.pin || "")) {
-      window.alert("PIN did not match.");
+    // The server never returns PINs, so there is no current PIN to compare
+    // against here; the signed-in manager session authorizes the change and
+    // the server hashes the new PIN when it saves.
+    const newPin = window.prompt(`Enter new PIN for ${store.name}`)?.trim();
+    if (!newPin) return;
+    if (pinUsedInSession(newPin, `store:${store.id}`)) {
+      window.alert("Each register and cashier must use a different PIN.");
       return;
     }
-    const newPin = window.prompt("Enter new store PIN");
-    if (!newPin) return;
-    store.pin = String(newPin);
-    render();
-    persistNow();
+    await saveNewPin(store, `store:${store.id}`, newPin);
   }
 
-  function deleteStore(storeId) {
+  async function toggleStoreActive(storeId) {
     const store = state.stores.find((candidate) => candidate.id === storeId);
     if (!store) return;
-    if (state.stores.length <= 1) {
-      window.alert("Create another store before deleting this one.");
-      return;
-    }
-    const currentPin = window.prompt(`Enter PIN to delete ${store.name}`);
-    if (currentPin !== String(store.pin || "")) {
-      window.alert("PIN did not match.");
-      return;
-    }
-    state.stores = state.stores.filter((candidate) => candidate.id !== storeId);
-    state.items = state.items.filter((item) => item.storeId !== storeId);
-    state.registers = state.registers.filter((register) => register.storeId !== storeId);
-    state.users = state.users.filter((user) => user.storeId !== storeId);
-    state.orders = state.orders.filter((order) => order.storeId !== storeId);
-    if (state.selectedStoreId === storeId) {
-      state.selectedStoreId = state.stores[0].id;
-      state.cart = [];
+    if (store.active === false) {
+      if (!window.confirm(`Reactivate ${store.name}? Its register and cashier PINs will work again.`)) return;
+      store.active = true;
+    } else {
+      if (!state.stores.some((candidate) => candidate.id !== storeId && candidate.active !== false)) {
+        window.alert("Create or reactivate another store before deactivating this one.");
+        return;
+      }
+      if (!window.confirm(`Deactivate ${store.name}? Nothing is deleted: its orders, items, registers, and cashiers are kept, and the store can be reactivated later.`)) return;
+      // Archive-only: flag inactive, keep orders/items/registers/users intact.
+      store.active = false;
+      if (state.selectedStoreId === storeId) state.cart = [];
     }
     render();
-    persistNow();
+    await persistNow();
   }
 
   function renderRegisterControls() {
     elements.newRegisterStoreSelect.innerHTML = "";
-    state.stores.forEach((store) => {
+    state.stores.filter((store) => store.active !== false || store.id === state.selectedStoreId).forEach((store) => {
       const option = document.createElement("option");
       option.value = store.id;
-      option.textContent = store.name;
+      option.textContent = store.active === false ? `${store.name} (inactive)` : store.name;
       option.selected = store.id === state.selectedStoreId;
       elements.newRegisterStoreSelect.appendChild(option);
     });
@@ -880,10 +941,10 @@
 
   function renderUserControls() {
     elements.newUserStoreSelect.innerHTML = "";
-    state.stores.forEach((store) => {
+    state.stores.filter((store) => store.active !== false || store.id === state.selectedStoreId).forEach((store) => {
       const option = document.createElement("option");
       option.value = store.id;
-      option.textContent = store.name;
+      option.textContent = store.active === false ? `${store.name} (inactive)` : store.name;
       option.selected = store.id === state.selectedStoreId;
       elements.newUserStoreSelect.appendChild(option);
     });
@@ -917,14 +978,11 @@
     if (!user) return;
     const pin = window.prompt(`Enter a new PIN for ${user.name}`)?.trim();
     if (!pin) return;
-    const duplicate = state.users.some((candidate) => candidate.id !== user.id && String(candidate.pin) === pin) || state.stores.some((store) => String(store.pin) === pin);
-    if (duplicate) {
+    if (pinUsedInSession(pin, `user:${user.id}`)) {
       window.alert("Each register and cashier must use a different PIN.");
       return;
     }
-    user.pin = pin;
-    render();
-    await persistNow();
+    await saveNewPin(user, `user:${user.id}`, pin);
   }
 
   async function editUser(userId) {
@@ -993,7 +1051,7 @@
 
   function getCachedReceipts() {
     const keyFor = (order) => order.checkoutId || JSON.stringify([order.storeId, order.id, order.createdAt]);
-    const saved = new Set((savedManagerState?.orders ?? state.orders).map(keyFor));
+    const saved = new Set([...(savedManagerState?.orders ?? state.orders), ...(savedManagerState?.archivedOrders ?? state.archivedOrders ?? [])].map(keyFor));
     const backup = JSON.parse(localStorage.getItem(receiptBackupKey) || "[]");
     const missing = new Map();
     for (const order of [...backup, ...originalCachedOrders]) {
@@ -1099,50 +1157,238 @@
     renderReportRows(elements.wasteReportList, rows, "No wastage recorded in this period");
   }
 
-  function getPurgeTargetOrders() {
+  function getArchiveTargetOrders() {
     const storeOrders = state.orders.filter((order) => (order.storeId || state.selectedStoreId) === state.selectedStoreId);
-    if (elements.purgeMode.value === "before") {
-      if (!elements.purgeBeforeDate.value) return [];
-      const cutoff = new Date(`${elements.purgeBeforeDate.value}T00:00:00`);
+    if (elements.archiveMode.value === "before") {
+      if (!elements.archiveBeforeDate.value) return [];
+      const cutoff = new Date(`${elements.archiveBeforeDate.value}T00:00:00`);
       return storeOrders.filter((order) => new Date(order.createdAt) < cutoff);
     }
-    if (!elements.purgeMonth.value) return [];
-    const [year, month] = elements.purgeMonth.value.split("-").map(Number);
+    if (!elements.archiveMonth.value) return [];
+    const [year, month] = elements.archiveMonth.value.split("-").map(Number);
     const start = new Date(year, month - 1, 1);
     const end = new Date(year, month, 1);
     return storeOrders.filter((order) => new Date(order.createdAt) >= start && new Date(order.createdAt) < end);
   }
 
-  function updatePurgeControls() {
-    const byMonth = elements.purgeMode.value === "month";
-    elements.purgeBeforeLabel.hidden = byMonth;
-    elements.purgeMonthLabel.hidden = !byMonth;
-    renderPurgePreview();
+  function updateArchiveControls() {
+    const byMonth = elements.archiveMode.value === "month";
+    elements.archiveBeforeLabel.hidden = byMonth;
+    elements.archiveMonthLabel.hidden = !byMonth;
+    renderArchivePreview();
   }
 
-  function renderPurgePreview() {
-    if (!elements.purgeMode || appMode !== "back-office") return;
-    const targetOrders = getPurgeTargetOrders();
-    const hasSelection = elements.purgeMode.value === "month" ? Boolean(elements.purgeMonth.value) : Boolean(elements.purgeBeforeDate.value);
-    elements.deleteOldOrdersButton.disabled = !hasSelection || targetOrders.length === 0;
-    elements.deleteOldOrdersButton.textContent = `Delete ${targetOrders.length} receipt${targetOrders.length === 1 ? "" : "s"}`;
+  function renderArchivePreview() {
+    if (!elements.archiveMode || appMode !== "back-office") return;
+    const targetOrders = getArchiveTargetOrders();
+    const hasSelection = elements.archiveMode.value === "month" ? Boolean(elements.archiveMonth.value) : Boolean(elements.archiveBeforeDate.value);
+    elements.archiveOldOrdersButton.disabled = !hasSelection || targetOrders.length === 0;
+    elements.archiveOldOrdersButton.textContent = `Archive ${targetOrders.length} receipt${targetOrders.length === 1 ? "" : "s"}`;
     if (!hasSelection) {
-      elements.purgePreview.textContent = "Choose a date or month to review matching receipts.";
+      elements.archivePreview.textContent = "Choose a date or month to review matching receipts.";
       return;
     }
-    elements.purgePreview.textContent = targetOrders.length ? `${targetOrders.length} receipt${targetOrders.length === 1 ? "" : "s"} will be permanently deleted from this store.` : "No receipts match this selection.";
+    elements.archivePreview.textContent = targetOrders.length
+      ? `${targetOrders.length} receipt${targetOrders.length === 1 ? "" : "s"} will move to Historical sales. Nothing is deleted, and archived receipts can be recovered.`
+      : "No receipts match this selection.";
   }
 
-  async function deleteOldOrders() {
+  async function archiveOldOrders() {
     if (appMode !== "back-office") return;
-    const targetOrders = getPurgeTargetOrders();
+    const targetOrders = getArchiveTargetOrders();
     if (!targetOrders.length) return;
     const count = targetOrders.length;
-    if (!window.confirm(`Delete ${count} completed receipt${count === 1 ? "" : "s"}? This cannot be undone.`)) return;
-    const targets = new Set(targetOrders.map((order) => order.id));
-    state.orders = state.orders.filter((order) => !targets.has(order.id));
+    if (!window.confirm(`Archive ${count} completed receipt${count === 1 ? "" : "s"}? They move to Historical sales and can be recovered later. Nothing is deleted.`)) return;
+    const keyFor = (order) => order.checkoutId || JSON.stringify([order.storeId, order.id, order.createdAt]);
+    const targets = new Set(targetOrders.map(keyFor));
+    const alreadyArchived = new Set(state.archivedOrders.map(keyFor));
+    const archivedAt = new Date().toISOString();
+    // Move, never delete: matching receipts leave the active order list and
+    // are kept in archivedOrders (deduplicated if somehow already there).
+    state.archivedOrders = [
+      ...state.archivedOrders,
+      ...targetOrders.filter((order) => !alreadyArchived.has(keyFor(order))).map((order) => ({ ...order, archivedAt })),
+    ];
+    state.orders = state.orders.filter((order) => !targets.has(keyFor(order)));
     render();
     await persistNow();
+    historyState.page = 1;
+    loadHistory();
+  }
+
+  function renderHistoryStoreOptions() {
+    if (!elements.historyStoreSelect || appMode !== "back-office") return;
+    const previous = elements.historyStoreSelect.value;
+    elements.historyStoreSelect.innerHTML = "";
+    const all = document.createElement("option");
+    all.value = "";
+    all.textContent = "All stores";
+    elements.historyStoreSelect.appendChild(all);
+    state.stores.forEach((store) => {
+      const option = document.createElement("option");
+      option.value = store.id;
+      option.textContent = store.active === false ? `${store.name} (inactive)` : store.name;
+      elements.historyStoreSelect.appendChild(option);
+    });
+    // Follow the manager's selected store until they pick a history filter.
+    elements.historyStoreSelect.value = historyState.storeFilterTouched && [...elements.historyStoreSelect.options].some((option) => option.value === previous)
+      ? previous
+      : state.selectedStoreId;
+  }
+
+  function historyQueryParams(includePaging = true) {
+    const params = new URLSearchParams();
+    if (elements.historyFromDate.value) params.set("from", elements.historyFromDate.value);
+    if (elements.historyToDate.value) params.set("to", elements.historyToDate.value);
+    if (elements.historyStoreSelect.value) params.set("storeId", elements.historyStoreSelect.value);
+    const query = elements.historySearchInput.value.trim();
+    if (query) params.set("q", query);
+    if (includePaging) {
+      params.set("page", String(historyState.page));
+      params.set("pageSize", String(historyState.pageSize));
+    }
+    return params;
+  }
+
+  function historyOrderId(order) {
+    return order.id ?? order.orderId ?? order.number ?? "";
+  }
+
+  function historyOrderTotal(order) {
+    return Number(order.totals?.total ?? order.total ?? order.amount ?? 0) || 0;
+  }
+
+  function historyStoreName(order) {
+    return order.storeName || state.stores.find((store) => store.id === order.storeId)?.name || order.storeId || "";
+  }
+
+  async function loadHistory() {
+    if (appMode !== "back-office" || !elements.historyTableBody) return;
+    if (!remoteMode) {
+      elements.historyStatus.textContent = "Historical sales are available in shared (server) mode.";
+      renderHistoryRows();
+      return;
+    }
+    const seq = ++historyState.requestSeq;
+    elements.historyStatus.textContent = "Loading historical sales…";
+    try {
+      const data = await api(`/api/history?${historyQueryParams().toString()}`, { cache: "no-store" });
+      if (seq !== historyState.requestSeq) return;
+      const orders = Array.isArray(data) ? data : (data.orders || data.items || data.history || data.results || data.rows || []);
+      historyState.orders = orders;
+      historyState.total = Number(data.total ?? data.totalCount ?? data.count ?? orders.length) || 0;
+      historyState.page = Number(data.page) || historyState.page;
+      historyState.pageSize = Number(data.pageSize) || historyState.pageSize;
+      historyState.totalPages = Math.max(1, Number(data.totalPages) || Math.ceil(historyState.total / historyState.pageSize) || 1);
+      historyState.loaded = true;
+      elements.historyStatus.textContent = historyState.total
+        ? `${historyState.total} archived receipt${historyState.total === 1 ? "" : "s"} found.`
+        : "No archived receipts match these filters.";
+    } catch (error) {
+      if (seq !== historyState.requestSeq) return;
+      historyState.orders = [];
+      historyState.total = 0;
+      historyState.totalPages = 1;
+      elements.historyStatus.textContent = `Could not load historical sales: ${error.message}`;
+    }
+    renderHistoryRows();
+  }
+
+  function renderHistoryRows() {
+    if (!elements.historyTableBody) return;
+    elements.historyTableBody.innerHTML = "";
+    const dates = orderDateTimeFormatter({ dateStyle: "medium", timeStyle: "short" });
+    if (!historyState.orders.length) {
+      const row = document.createElement("tr");
+      row.innerHTML = '<td colspan="7">No archived receipts to show</td>';
+      elements.historyTableBody.appendChild(row);
+    }
+    historyState.orders.forEach((order) => {
+      const row = document.createElement("tr");
+      row.innerHTML = `
+        <td>#${escapeHtml(historyOrderId(order))}</td>
+        <td>${escapeHtml(order.customer || order.customerName || "")}</td>
+        <td>${escapeHtml(historyStoreName(order))}</td>
+        <td>${escapeHtml(order.payment || order.paymentMethod || "")}</td>
+        <td>${price(historyOrderTotal(order))}</td>
+        <td>${displayOrderDate(dates, order.createdAt || order.date || order.archivedAt)}</td>
+        <td>
+          <button class="secondary-button" type="button" data-history-action="detail">Details</button>
+          <button class="secondary-button" type="button" data-history-action="recover">Recover</button>
+        </td>
+      `;
+      row.querySelector('[data-history-action="detail"]').addEventListener("click", () => showHistoryDetail(order));
+      row.querySelector('[data-history-action="recover"]').addEventListener("click", () => recoverHistoryOrder(order));
+      elements.historyTableBody.appendChild(row);
+    });
+    elements.historyPageLabel.textContent = `Page ${historyState.page} of ${historyState.totalPages}`;
+    elements.historyPrevButton.disabled = historyState.page <= 1;
+    elements.historyNextButton.disabled = historyState.page >= historyState.totalPages;
+  }
+
+  function showHistoryDetail(order) {
+    historyState.detailOrder = order;
+    const dates = orderDateTimeFormatter({ dateStyle: "medium", timeStyle: "medium" });
+    const items = order.items || order.lines || [];
+    const itemRows = items.map((item) => `
+      <div class="receipt-line"><span>${Number(item.qty) || 1} x ${escapeHtml(item.name || "")}</span><strong>${price((Number(item.price) || 0) * (Number(item.qty) || 1))}</strong></div>
+    `).join("");
+    elements.historyDetailContent.innerHTML = `
+      <h3>Archived order #${escapeHtml(historyOrderId(order))}</h3>
+      <p>${displayOrderDate(dates, order.createdAt || order.date || order.archivedAt)}<br>
+      ${escapeHtml(order.customer || order.customerName || "")}<br>
+      Store: ${escapeHtml(historyStoreName(order))}<br>
+      Cashier: ${escapeHtml(order.cashierName || "Cashier 1")}<br>
+      ${escapeHtml(order.source || "In Store")} / ${escapeHtml(order.payment || order.paymentMethod || "")}</p>
+      ${order.note ? `<p>Note: ${escapeHtml(order.note)}</p>` : ""}
+      ${itemRows || "<p>Item details are not included in this archived record.</p>"}
+      <hr>
+      <div class="receipt-line"><span>Subtotal</span><strong>${price(order.totals?.subtotal ?? historyOrderTotal(order))}</strong></div>
+      <div class="receipt-line"><span>Discount</span><strong>-${price(order.totals?.discount)}</strong></div>
+      <div class="receipt-line"><span>Tax</span><strong>${price(order.totals?.tax)}</strong></div>
+      <div class="receipt-line"><span>Total</span><strong>${price(historyOrderTotal(order))}</strong></div>
+      ${order.archivedAt ? `<p>Archived ${displayOrderDate(dates, order.archivedAt)}</p>` : ""}
+    `;
+    elements.historyDetailDialog.showModal();
+  }
+
+  async function recoverHistoryOrder(order) {
+    if (appMode !== "back-office" || !remoteMode) return;
+    const id = historyOrderId(order);
+    if (!window.confirm(`Recover archived order #${id} back into active orders?`)) return;
+    try {
+      await api("/api/history/recover", {
+        method: "POST",
+        body: JSON.stringify({ id, orderId: id, checkoutId: order.checkoutId || undefined, storeId: order.storeId || elements.historyStoreSelect.value || undefined }),
+      });
+      if (elements.historyDetailDialog.open) elements.historyDetailDialog.close();
+      elements.historyStatus.textContent = `Order #${id} recovered into active orders.`;
+      await refreshRemoteState();
+      if (historyState.orders.length <= 1 && historyState.page > 1) historyState.page -= 1;
+      await loadHistory();
+    } catch (error) {
+      elements.historyStatus.textContent = `Could not recover order #${id}: ${error.message}`;
+    }
+  }
+
+  async function exportHistory() {
+    if (appMode !== "back-office") return;
+    if (!remoteMode) {
+      elements.historyStatus.textContent = "Historical sales export is available in shared (server) mode.";
+      return;
+    }
+    try {
+      const response = await fetch(`/api/history/export?${historyQueryParams(false).toString()}`, { credentials: "same-origin" });
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(data?.message || `Request failed (${response.status})`);
+      }
+      const disposition = response.headers.get("content-disposition") || "";
+      const filename = disposition.match(/filename="?([^";]+)"?/)?.[1] || "historical-sales.csv";
+      downloadFile(await response.blob(), filename);
+    } catch (error) {
+      elements.historyStatus.textContent = `Could not export historical sales: ${error.message}`;
+    }
   }
 
   function renderDashboard() {
@@ -1869,10 +2115,36 @@
       downloadFile(new Blob([JSON.stringify(orders, null, 2)], { type: "application/json" }), "vedrix-device-receipts.json");
     });
   });
-  elements.purgeMode.addEventListener("change", updatePurgeControls);
-  elements.purgeBeforeDate.addEventListener("change", renderPurgePreview);
-  elements.purgeMonth.addEventListener("change", renderPurgePreview);
-  elements.deleteOldOrdersButton.addEventListener("click", deleteOldOrders);
+  elements.archiveMode.addEventListener("change", updateArchiveControls);
+  elements.archiveBeforeDate.addEventListener("change", renderArchivePreview);
+  elements.archiveMonth.addEventListener("change", renderArchivePreview);
+  elements.archiveOldOrdersButton.addEventListener("click", archiveOldOrders);
+  const applyHistoryFilters = () => { historyState.page = 1; loadHistory(); };
+  elements.historySearchButton.addEventListener("click", applyHistoryFilters);
+  elements.historySearchInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); applyHistoryFilters(); }
+  });
+  [elements.historyFromDate, elements.historyToDate].forEach((control) =>
+    control.addEventListener("change", applyHistoryFilters));
+  elements.historyStoreSelect.addEventListener("change", () => {
+    historyState.storeFilterTouched = true;
+    applyHistoryFilters();
+  });
+  elements.historyPageSizeSelect.addEventListener("change", () => {
+    historyState.pageSize = Number(elements.historyPageSizeSelect.value) || 25;
+    applyHistoryFilters();
+  });
+  elements.historyPrevButton.addEventListener("click", () => {
+    if (historyState.page > 1) { historyState.page -= 1; loadHistory(); }
+  });
+  elements.historyNextButton.addEventListener("click", () => {
+    if (historyState.page < historyState.totalPages) { historyState.page += 1; loadHistory(); }
+  });
+  elements.historyExportButton.addEventListener("click", exportHistory);
+  elements.historyDetailCloseButton.addEventListener("click", () => elements.historyDetailDialog.close());
+  elements.historyDetailRecoverButton.addEventListener("click", () => {
+    if (historyState.detailOrder) recoverHistoryOrder(historyState.detailOrder);
+  });
   elements.reportRange.addEventListener("change", () => { updateCustomRangeFields(); renderReports(); });
   elements.reportStartDate.addEventListener("change", renderReports);
   elements.reportEndDate.addEventListener("change", renderReports);
@@ -2218,34 +2490,43 @@
     const pin = elements.newUserPinInput.value.trim();
     const storeId = elements.newUserStoreSelect.value;
     if (!name || !pin || !storeId) return;
-    const duplicate = state.users.some((user) => String(user.pin) === pin) || state.stores.some((store) => String(store.pin) === pin);
-    if (duplicate) {
+    if (pinUsedInSession(pin, "")) {
       window.alert("Each register and cashier must use a different PIN.");
       return;
     }
-    state.users.push({ id: uid("user"), name, pin, storeId, role: "cashier" });
+    const user = { id: uid("user"), name, storeId, role: "cashier" };
+    state.users.push(user);
     elements.userForm.reset();
-    render();
-    await persistNow();
+    await saveNewPin(user, `user:${user.id}`, pin);
   });
 
   elements.storeForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const name = elements.newStoreNameInput.value.trim();
     if (!name) return;
+    const newStorePin = elements.newStorePinInput.value.trim();
+    if (!newStorePin) {
+      window.alert("Enter a PIN for the new store.");
+      return;
+    }
+    if (pinUsedInSession(newStorePin, "")) {
+      window.alert("Each register and cashier must use a different PIN.");
+      return;
+    }
     const sourceStoreId = state.selectedStoreId;
     const sourceStore = getSelectedStore();
     const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "") || uid("store");
     const id = state.stores.some((store) => store.id === slug) ? `${slug}-${Date.now().toString(36)}` : slug;
-    state.stores.push({
+    const newStore = {
       id,
       name,
       address: elements.newStoreAddressInput.value.trim(),
-      pin: String(elements.newStorePinInput.value.trim() || "1234"),
+      active: true,
       taxRate: sourceStore.taxRate ?? state.settings.taxRate,
       receiptHeader: sourceStore.receiptHeader || sourceStore.name,
       receiptFooter: sourceStore.receiptFooter ?? state.settings.receiptFooter
-    });
+    };
+    state.stores.push(newStore);
     const itemIds = new Map();
     state.items.filter((item) => item.storeId === sourceStoreId).forEach((item) => {
       const newItemId = `${item.id}-${id}`;
@@ -2261,8 +2542,7 @@
     state.activeCategory = "All";
     state.cart = [];
     elements.storeForm.reset();
-    render();
-    await persistNow();
+    await saveNewPin(newStore, `store:${newStore.id}`, newStorePin);
   });
 
   elements.registerForm.addEventListener("submit", (event) => {
@@ -2287,7 +2567,7 @@
     setLoginRole(appMode);
     setLoginVisible(true);
     loadRemoteState();
-    window.setInterval(refreshRemoteState, 10000);
+    window.setInterval(refreshRemoteState, 30000);
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) refreshRemoteState();
     });

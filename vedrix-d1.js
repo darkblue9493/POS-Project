@@ -32,22 +32,33 @@ function unpacked(text) {
 function validate(state) {
   if (!state?.stores?.length || !state.items?.length ||
       !["orders","users","items","stores","coupons","waste","registers"].every(k=>Array.isArray(state[k])) ||
+      (state.archivedOrders !== undefined && !Array.isArray(state.archivedOrders)) ||
       !Number.isSafeInteger(Number(state.nextOrderNumber)) || Number(state.nextOrderNumber)<1) {
     throw failure("Invalid Vedrix state. Verify the source export.");
   }
 }
 const active = "SELECT revision, payload FROM vedrix_active WHERE id=1";
+function splitArchive(state, archive) {
+  const archived = Array.isArray(state.archivedOrders) ? state.archivedOrders : [];
+  const activeState = { ...state, archivedOrders: [] };
+  const merged = archive ? { ...archive } : {};
+  if (archived.length) merged.orders = [...(merged.orders || []), ...archived];
+  return { activeState, archive: Object.keys(merged).length ? merged : null };
+}
 async function importOnce(state) {
   validate(state);
-  const payload = packed(state);
+  const split = splitArchive(state);
+  const payload = packed(split.activeState);
+  const moved = split.archive ? packed(split.archive) : "";
   if (payload.length > 1800000) throw failure("Export requires splitting before D1 import.");
   await query("CREATE TABLE IF NOT EXISTS vedrix_active(id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL, payload TEXT NOT NULL, moved TEXT NOT NULL)");
   await query("CREATE TABLE IF NOT EXISTS vedrix_history(revision TEXT PRIMARY KEY, archived_at TEXT NOT NULL, payload TEXT NOT NULL)");
   await query("CREATE TRIGGER IF NOT EXISTS vedrix_archive AFTER UPDATE ON vedrix_active WHEN NEW.moved <> '' BEGIN INSERT INTO vedrix_history VALUES(NEW.revision, datetime('now'), NEW.moved); END");
   const revision = randomUUID();
-  await query("INSERT INTO vedrix_active VALUES(1, ?, ?, '') ON CONFLICT(id) DO NOTHING", [revision, payload]);
+  await query("INSERT INTO vedrix_active VALUES(1, ?, ?, ?) ON CONFLICT(id) DO NOTHING", [revision, payload, moved]);
+  if (moved) await query("INSERT OR IGNORE INTO vedrix_history VALUES(?, datetime('now'), ?)", [revision, moved]);
   const [saved] = await query(active);
-  if (!saved || !isDeepStrictEqual(unpacked(saved.payload),state)) {
+  if (!saved || !isDeepStrictEqual(unpacked(saved.payload),split.activeState)) {
     throw failure("D1 state differs. No existing state was overwritten. Stop the switch.");
   }
   return { revision: saved.revision, bytes: payload.length, stores: state.stores.length,
@@ -69,12 +80,16 @@ function rotate(state, now) {
     }
     if (moved.length) { changes[k]=kept; archive[k]=moved; }
   }
+  if (Array.isArray(state.archivedOrders) && state.archivedOrders.length) {
+    changes.archivedOrders=[]; archive.orders=[...(archive.orders||[]),...state.archivedOrders];
+  }
   return Object.keys(archive).length ? { state: {...state,...changes}, archive } : null;
 }
 let cache, nextRotation = 0;
 async function write(state, expected, archive) {
   validate(state);
-  const payload=packed(state), moved=archive ? packed(archive) : "";
+  const split=splitArchive(state, archive);
+  const payload=packed(split.activeState), moved=split.archive ? packed(split.archive) : "";
   if (payload.length + moved.length > 1900000) throw failure("D1 snapshot limit approached. No sale confirmed.");
   const revision=randomUUID();
   const rows=await query("UPDATE vedrix_active SET revision=?, payload=?, moved=? WHERE id=1 AND revision=? RETURNING revision",
@@ -111,4 +126,36 @@ async function read(known) {
   }
   throw failure("Register busy. Retry the same ticket.");
 }
-module.exports={read,write,importOnce,rotate};
+
+// Archived batches written by the rotation trigger. Read-only; results are
+// cached against a cheap metadata fingerprint so history/checkout dedupe
+// does not re-download every batch on each call.
+let historyCache;
+async function readHistory() {
+  const [meta] = await query(
+    "SELECT COUNT(*) AS batches, COALESCE(MAX(archived_at),'') AS latest, " +
+    "COALESCE(SUM(LENGTH(payload)),0) AS bytes FROM vedrix_history");
+  const fingerprint = [meta?.batches, meta?.latest, meta?.bytes].join(":");
+  if (historyCache?.fingerprint === fingerprint) return structuredClone(historyCache.data);
+  const rows = await query(
+    "SELECT revision, archived_at, payload FROM vedrix_history ORDER BY archived_at ASC, revision ASC");
+  const data = { orders: [], coupons: [], waste: [], batches: [] };
+  for (const row of rows) {
+    const batch = unpacked(row.payload);
+    const counts = {};
+    for (const bucket of ["orders", "coupons", "waste"]) {
+      const entries = Array.isArray(batch?.[bucket]) ? batch[bucket] : [];
+      counts[bucket] = entries.length;
+      for (const entry of entries) {
+        if (entry && typeof entry === "object") {
+          data[bucket].push({ ...entry, archived: true, archiveSource: "d1:vedrix_history",
+            archiveBatchAt: row.archived_at, archiveRevision: row.revision });
+        }
+      }
+    }
+    data.batches.push({ revision: row.revision, archivedAt: row.archived_at, counts });
+  }
+  historyCache = { fingerprint, data };
+  return structuredClone(data);
+}
+module.exports={read,write,importOnce,rotate,readHistory};

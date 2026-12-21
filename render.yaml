@@ -6,9 +6,23 @@ services:
     buildCommand: npm install
     startCommand: npm start
     envVars:
+      # Supabase stays configured during and after the D1 cutover: it is the
+      # rollback/recovery source. Do not remove these when switching backends.
       - key: SUPABASE_URL
         value: https://hlgjrgabubyqazxeqyaz.supabase.co
       - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      # Cloudflare D1 (opt-in). sync: false = Render prompts for the value;
+      # no value is stored in this repo. Leave VEDRIX_BACKEND unset/blank to
+      # keep the Supabase backend; set it to "d1" only at cutover, together
+      # with the three CF_* values (see D1-MIGRATION.md).
+      - key: VEDRIX_BACKEND
+        sync: false
+      - key: CF_ACCOUNT_ID
+        sync: false
+      - key: CF_D1_DATABASE_ID
+        sync: false
+      - key: CF_D1_TOKEN
         sync: false
       - key: PERSISTENCE_REQUIRED
         value: "true"
