@@ -27,6 +27,18 @@ To use it anywhere:
 6. Set `BACK_OFFICE_PIN` to the manager/back-office PIN. There is **no default**: if this variable is not set, back-office sign-in is disabled (the server returns 503) until it is set. Choose a non-default PIN, distinct from every register/store PIN.
 7. Open the live website address from any register, tablet, or phone.
 
+## Bandwidth
+
+Hosted bandwidth is metered, so responses are kept small: JSON and static
+assets are brotli/gzip-compressed when the browser accepts it, static files
+carry a content `ETag` and revalidate with an empty `304`, and state polling
+sends the known revision as an `ETag` so an unchanged register also gets an
+empty `304`. Polling adapts from 30 seconds (busy) to 2 minutes (quiet),
+backs off to 4 minutes on failures, and pauses while the tab is hidden. A
+checkout whose register revision matches the server's returns a small delta
+(order, stock, coupons, next order number) instead of the full state; a
+stale or unknown revision still receives the full state to resync.
+
 The included `render.yaml` includes the Supabase project URL. Add the service-role key in Render's Environment settings to make Supabase the persistent shared store. The hosted app refuses to run without working persistent storage, so a configuration issue is visible before it can cause data loss.
 
 Live paths:

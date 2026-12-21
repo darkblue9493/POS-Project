@@ -452,6 +452,7 @@
       headers: { "content-type": "application/json", ...(options.headers || {}) },
       ...options,
     });
+    if (response.status === 304) return { ok: true, unchanged: true };
     const data = await response.json().catch(() => null);
     if (!response.ok || !data) {
       throw Object.assign(new Error(data?.message || `Request failed (${response.status})`), { status: response.status });
@@ -704,20 +705,25 @@
     if (!skipSave) saveState();
   }
 
+  // Returns "changed" | "unchanged" | "error" | "skipped" so the poll
+  // scheduler can adapt its interval (see scheduleStatePoll).
   async function refreshRemoteState() {
-    if (!remoteMode || !hydrated || document.hidden || savingCheckout) return;
+    if (!remoteMode || !hydrated || document.hidden || savingCheckout) return "skipped";
     const revision = stateRevision;
     try {
       // Reports can be newer than unsaved edits. Never use the report
       // revision as permission to overwrite the manager's working copy.
       const known = appMode === "back-office" ? managerReportRevision : revision;
       const data = await api("/api/state", known ? {
-        headers: { "x-vedrix-revision": known },
+        // Revision as ETag: unchanged state answers an empty 304.
+        // x-vedrix-revision keeps older servers on the small-JSON path.
+        headers: { "x-vedrix-revision": known,
+          "if-none-match": `"vedrix-${encodeURIComponent(known)}"` },
         cache: "no-store",
       } : { cache: "no-store" });
-      if (savingCheckout || revision !== stateRevision) return;
+      if (savingCheckout || revision !== stateRevision) return "skipped";
       if (appMode === "back-office") {
-        if (known !== managerReportRevision) return;
+        if (known !== managerReportRevision) return "skipped";
         if (!data.unchanged) {
           savedManagerState = data.state;
           managerReportRevision = data.revision;
@@ -725,9 +731,10 @@
         renderDashboard();
         renderOrders();
         renderReports();
-        return;
+        return data.unchanged ? "unchanged" : "changed";
       }
-      if (data.unchanged || saveTimer) return;
+      if (data.unchanged) return "unchanged";
+      if (saveTimer) return "skipped";
       stateRevision = data.revision;
       const selectedStoreId = data.session?.storeId || state.selectedStoreId;
       const cart = state.cart;
@@ -745,9 +752,37 @@
       };
       currentCashierName = data.session?.cashierName || currentCashierName || "Cashier 1";
       render(true);
+      return "changed";
     } catch (error) {
       // A temporary connection issue must never interrupt an active register.
+      return "error";
     }
+  }
+
+  // Adaptive polling: a busy register polls every 30s; a quiet one backs
+  // off to 2 minutes, and failures back off to 4 minutes with jitter so a
+  // store full of registers does not retry in lockstep after an outage.
+  // Any change (or the tab becoming visible) snaps back to 30s. Hidden
+  // tabs do not fetch at all.
+  const POLL_BASE_MS = 30000;
+  const POLL_MAX_MS = 120000;
+  const POLL_ERROR_MAX_MS = 240000;
+  let pollDelayMs = POLL_BASE_MS;
+  let pollTimer = null;
+  function scheduleStatePoll(result) {
+    if (result === "changed") pollDelayMs = POLL_BASE_MS;
+    else if (result === "unchanged") {
+      pollDelayMs = Math.min(POLL_MAX_MS, Math.round(pollDelayMs * 1.5));
+    } else if (result === "error") {
+      pollDelayMs = Math.min(POLL_ERROR_MAX_MS,
+        Math.max(POLL_BASE_MS, pollDelayMs * 2));
+    }
+    const jitter = result === "error" ? pollDelayMs * 0.2 * Math.random() : 0;
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(async () => {
+      if (document.hidden) { scheduleStatePoll("skipped"); return; }
+      scheduleStatePoll(await refreshRemoteState());
+    }, pollDelayMs + jitter);
   }
 
   function ensureSelectedStore() {
@@ -1573,6 +1608,35 @@
     return JSON.parse(localStorage.getItem(pendingCheckoutKey) || "null");
   }
 
+  // Apply the server's checkout delta: this order, consumed stock, coupon
+  // effects and the next order number. Everything else in local state is
+  // already at the revision the delta was built on.
+  function applyCheckoutDelta(delta) {
+    const order = delta.order;
+    if (order && !delta.archived) {
+      const index = state.orders.findIndex((saved) =>
+        (order.checkoutId && saved.checkoutId === order.checkoutId &&
+          saved.storeId === order.storeId) || saved.id === order.id);
+      if (index >= 0) state.orders[index] = order;
+      else state.orders.unshift(order);
+    }
+    if (Number.isFinite(Number(delta.nextOrderNumber))) {
+      state.nextOrderNumber = Math.max(Number(state.nextOrderNumber) || 0,
+        Number(delta.nextOrderNumber));
+    }
+    for (const update of delta.items || []) {
+      const item = state.items.find((candidate) => candidate.id === update.id &&
+        (!update.storeId || !candidate.storeId || candidate.storeId === update.storeId));
+      if (item) item.stock = update.stock;
+    }
+    for (const coupon of delta.coupons || []) {
+      const index = state.coupons.findIndex((saved) =>
+        saved.code === coupon.code && saved.storeId === coupon.storeId);
+      if (index >= 0) state.coupons[index] = coupon;
+      else state.coupons.unshift(coupon);
+    }
+  }
+
   async function saveCheckout(checkout) {
     const dialog = document.getElementById("checkoutSaveDialog");
     const status = document.getElementById("checkoutSaveStatus");
@@ -1587,11 +1651,15 @@
       localStorage.setItem(pendingCheckoutKey, JSON.stringify(checkout));
       const saved = await api("/api/orders", {
         method: "POST",
-        body: JSON.stringify(checkout),
+        // Our known revision lets the server answer with a small delta
+        // when it applied the checkout directly on top of it; otherwise
+        // it returns the full state and we adopt that as before.
+        body: JSON.stringify({ ...checkout, revision: stateRevision }),
         signal: AbortSignal.timeout(45_000),
       });
       stateRevision = saved.revision;
-      Object.assign(state, saved.state);
+      if (saved.state) Object.assign(state, saved.state);
+      else if (saved.delta) applyCheckoutDelta(saved.delta);
       localStorage.removeItem(pendingCheckoutKey);
       finishCheckout();
       dialog.close();
@@ -2567,9 +2635,12 @@
     setLoginRole(appMode);
     setLoginVisible(true);
     loadRemoteState();
-    window.setInterval(refreshRemoteState, 30000);
+    scheduleStatePoll("changed");
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) refreshRemoteState();
+      if (!document.hidden) {
+        pollDelayMs = POLL_BASE_MS;
+        refreshRemoteState().then(scheduleStatePoll);
+      }
     });
   } else {
     render();

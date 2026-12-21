@@ -123,9 +123,52 @@ const defaultDb = {
   ]
 };
 
+// Bandwidth: Render egress is metered, and the full-state JSON / static
+// bundle dominated it. Compress compressible bodies with Node's stdlib zlib
+// (brotli preferred, gzip fallback; no new dependencies) whenever the client
+// advertises support. Small bodies stay identity: compression overhead and
+// CPU would cost more than they save.
+const COMPRESS_MIN_BYTES = 1024;
+const COMPRESSIBLE_TYPE = /^(?:text\/|application\/(?:json|manifest\+json|javascript)|image\/svg\+xml)/;
+function acceptedEncoding(req) {
+  const header = String(req?.headers?.["accept-encoding"] || "");
+  if (!header) return null;
+  const quality = {};
+  for (const part of header.split(",")) {
+    const [name, ...params] = part.trim().split(";");
+    let q = 1;
+    for (const param of params) {
+      const match = /^q=([0-9.]+)$/.exec(param.trim());
+      if (match) q = Number(match[1]);
+    }
+    if (name) quality[name.toLowerCase()] = q;
+  }
+  const allows = (name) => (quality[name] ?? quality["*"] ?? 0) > 0;
+  if (allows("br") && typeof zlib.brotliCompressSync === "function") return "br";
+  if (allows("gzip")) return "gzip";
+  return null;
+}
+function compressBody(body, encoding) {
+  return encoding === "br"
+    ? zlib.brotliCompressSync(body, { params: {
+        [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
+    : zlib.gzipSync(body, { level: 6 });
+}
+// Headers already set via res.setHeader (cache-control, set-cookie, etag...)
+// are preserved; only content negotiation headers are added here.
 function send(res, status, body, type = "text/plain; charset=utf-8") {
-  res.writeHead(status, { "content-type": type });
-  res.end(body);
+  const buffer = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+  const headers = { "content-type": type, vary: "Accept-Encoding" };
+  let payload = buffer;
+  const encoding = buffer.length >= COMPRESS_MIN_BYTES &&
+    COMPRESSIBLE_TYPE.test(type) ? acceptedEncoding(res.req) : null;
+  if (encoding) {
+    payload = compressBody(buffer, encoding);
+    headers["content-encoding"] = encoding;
+  }
+  headers["content-length"] = payload.length;
+  res.writeHead(status, headers);
+  res.end(res.req?.method === "HEAD" ? undefined : payload);
 }
 
 function sendJson(res, status, data) {
@@ -459,6 +502,7 @@ async function readDb(known) {
     if (persistentStorageRequired) {
       throw new Error("Persistent storage is not configured. Add SUPABASE_SERVICE_ROLE_KEY in Render before using Vedrix POS.");
     }
+    if (known && known === localRevision) return { unchanged: true, revision: localRevision };
     return { state: readDbFile(), revision: localRevision };
   }
 
@@ -816,8 +860,27 @@ async function recoverCachedReceipts(req,res,session){
   return sendJson(res,409,{message:"Other registers are saving. Retry recovery; cached receipts remain on this device."});
 }
 
+// Delta checkout response: when the register's known revision is exactly the
+// revision this checkout was applied on top of, the only changes it has not
+// seen are this order, the stock it consumed, its coupon effects and the
+// next order number -- so send just those instead of the full state
+// (~174 kB). Any other base (stale register, pending checkout from an older
+// client, concurrent sale) falls back to the full state, which keeps sync
+// correctness identical to before.
+function checkoutDelta(state, order, lines, coupons) {
+  return {
+    type: "checkout",
+    order: stripSecrets(order),
+    nextOrderNumber: state.nextOrderNumber,
+    items: lines.map((line) => ({ id: line.item.id,
+      storeId: line.item.storeId || order.storeId,
+      stock: Number(line.item.stock) || 0 })),
+    coupons: coupons.filter(Boolean).map((coupon) => stripSecrets(coupon))
+  };
+}
+
 async function recordOrder(req, res, session) {
-  const { order, couponCode } = await readBody(req);
+  const { order, couponCode, revision: clientRevision } = await readBody(req);
   if (!order || typeof order.checkoutId !== "string" || !order.checkoutId ||
       !Array.isArray(order.items) || !order.items.length ||
       !Number.isFinite(Date.parse(order.createdAt)) || !Number.isFinite(order.totals?.total)) {
@@ -839,8 +902,18 @@ async function recordOrder(req, res, session) {
       .find((saved) => saved.checkoutId === order.checkoutId && saved.storeId === order.storeId);
     const existing = activeMatch || stateArchiveMatch || archivedMatch;
     if (existing) {
+      const archived = !activeMatch || Boolean(existing.archived);
+      // Delta only when the register already holds this exact revision
+      // (e.g. a double submit); a lost-response retry has an older base and
+      // may also have missed other registers' sales, so it gets full state.
+      if (clientRevision && clientRevision === revision) {
+        return sendJson(res, 200, { order: stripSecrets(existing), duplicate: true,
+          archived, delta: { type: "checkout", order: stripSecrets(existing),
+            archived, nextOrderNumber: state.nextOrderNumber, items: [], coupons: [] },
+          revision });
+      }
       return sendJson(res, 200, { order: stripSecrets(existing), duplicate: true,
-        archived: !activeMatch || Boolean(existing.archived), state: publicState(state, session.role), revision });
+        archived, state: publicState(state, session.role), revision });
     }
     if (Date.parse(order.createdAt) < Date.now() - 15 * 86400000) {
       return sendJson(res, 409, { message: "This ticket is over 15 days old. Check the archive with a manager before recording the sale." });
@@ -866,6 +939,12 @@ async function recordOrder(req, res, session) {
     state.nextOrderNumber = maxId + 1;
     const savedRevision = await writeDb(state, revision);
     if (savedRevision) {
+      if (clientRevision && clientRevision === revision) {
+        return sendJson(res, 201, { order: stripSecrets(completed),
+          delta: checkoutDelta(state, completed, validated.lines,
+            [validated.redeemed, validated.issuedCoupon]),
+          revision: savedRevision });
+      }
       return sendJson(res, 201, { order: stripSecrets(completed), state: publicState(state, session.role), revision: savedRevision });
     }
   }
@@ -1139,8 +1218,8 @@ async function handleApi(req, res, url) {
     const pin = String(body.pin || "");
     const retryAfter = loginRetryAfterSeconds(req, role, body.storeId);
     if (retryAfter) {
-      res.writeHead(429, { "content-type": "application/json; charset=utf-8", "retry-after": String(retryAfter) });
-      res.end(JSON.stringify({ ok: false, message: "Too many failed PIN attempts. Try again later.", retryAfterSeconds: retryAfter }));
+      res.setHeader("retry-after", String(retryAfter));
+      sendJson(res, 429, { ok: false, message: "Too many failed PIN attempts. Try again later.", retryAfterSeconds: retryAfter });
       return;
     }
     let { state: db, revision } = await readDb();
@@ -1194,24 +1273,18 @@ async function handleApi(req, res, url) {
     const token = crypto.randomBytes(32).toString("hex");
     sessions.set(token, { createdAt: now, expiresAt: now + ttlMs, role,
       storeId: loginStore?.id || null, cashierName: loginUser?.name || "Cashier 1" });
-    res.writeHead(200, {
-      "content-type": "application/json; charset=utf-8",
-      "set-cookie": sessionCookie(req, token, Math.floor(ttlMs / 1000))
-    });
-    res.end(JSON.stringify({ ok: true, storeId: loginStore?.id || null,
+    res.setHeader("set-cookie", sessionCookie(req, token, Math.floor(ttlMs / 1000)));
+    sendJson(res, 200, { ok: true, storeId: loginStore?.id || null,
       cashierName: loginUser?.name || "Cashier 1", role,
       sessionExpiresAt: new Date(now + ttlMs).toISOString(),
-      state: publicState(db, role), revision }));
+      state: publicState(db, role), revision });
     return;
   }
 
   if (req.method === "POST" && url.pathname === "/api/logout") {
     sessions.delete(getCookie(req, "pos_session"));
-    res.writeHead(200, {
-      "content-type": "application/json; charset=utf-8",
-      "set-cookie": sessionCookie(req, "", 0)
-    });
-    res.end(JSON.stringify({ ok: true }));
+    res.setHeader("set-cookie", sessionCookie(req, "", 0));
+    sendJson(res, 200, { ok: true });
     return;
   }
 
@@ -1222,9 +1295,28 @@ async function handleApi(req, res, url) {
 
   if (req.method === "GET" && url.pathname === "/api/state") {
     res.setHeader("Cache-Control", "private, no-store");
-    const known = req.headers["x-vedrix-revision"];
+    // Conditional poll: the revision doubles as a strong ETag, so an
+    // unchanged register gets an empty 304 instead of a JSON body. The
+    // x-vedrix-revision header is still honoured for older clients, which
+    // keep receiving the small { unchanged: true } JSON reply.
+    const etagMatch = /^"?vedrix-([^"]+)"?$/.exec(
+      String(req.headers["if-none-match"] || "").trim().replace(/^W\//, ""));
+    let known = req.headers["x-vedrix-revision"];
+    if (!known && etagMatch) {
+      try { known = decodeURIComponent(etagMatch[1]); } catch { known = null; }
+    }
     const result = await readDb(known);
-    if (result.unchanged) return sendJson(res, 200, { ok: true, ...result });
+    if (result.revision) {
+      res.setHeader("ETag", `"vedrix-${encodeURIComponent(result.revision)}"`);
+    }
+    if (result.unchanged) {
+      if (etagMatch && known === result.revision) {
+        res.writeHead(304, { "cache-control": "private, no-store",
+          etag: res.getHeader("ETag") });
+        return res.end();
+      }
+      return sendJson(res, 200, { ok: true, ...result });
+    }
     const session = getSession(req);
     sendJson(res, 200, { ok: true, state: publicState(result.state, session?.role), revision: result.revision,
       session: { role: session?.role, storeId: session?.storeId, cashierName: session?.cashierName || "Cashier 1",
@@ -1255,13 +1347,11 @@ async function handleApi(req, res, url) {
       const history = await mergedHistory(url, { forExport: true });
       const format = url.searchParams.get("format") === "json" ? "json" : "csv";
       const filename = `vedrix-history-${history.type}.${format}`;
-      res.writeHead(200, {
-        "content-type": format === "csv" ? "text/csv; charset=utf-8" : "application/json; charset=utf-8",
-        "content-disposition": `attachment; filename="${filename}"`,
-        "cache-control": "private, no-store"
-      });
-      res.end(format === "csv" ? historyCsv(history.type, history.entries)
-        : JSON.stringify({ ok: true, ...history, orders: history.type === "orders" ? history.entries : undefined }, null, 2));
+      res.setHeader("content-disposition", `attachment; filename="${filename}"`);
+      res.setHeader("cache-control", "private, no-store");
+      send(res, 200, format === "csv" ? historyCsv(history.type, history.entries)
+        : JSON.stringify({ ok: true, ...history, orders: history.type === "orders" ? history.entries : undefined }, null, 2),
+        format === "csv" ? "text/csv; charset=utf-8" : "application/json; charset=utf-8");
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/history/recover") {
@@ -1334,6 +1424,26 @@ const server = http.createServer((req, res) => {
   fs.readFile(requested, (error, data) => {
     if (error) {
       send(res, 404, "Not found");
+      return;
+    }
+    // Conditional caching: a strong content ETag lets repeat loads (and the
+    // service worker's network-first fetch) revalidate with an empty 304
+    // instead of re-downloading app.js/styles.css/index.html every time.
+    // max-age=0 + must-revalidate keeps deploys visible immediately -- the
+    // ?v= strings in index.html are not bumped on every release, so a long
+    // max-age could pin registers to a stale bundle.
+    const etag = `"${crypto.createHash("sha256").update(data).digest("base64url")}"`;
+    res.setHeader("ETag", etag);
+    res.setHeader("Cache-Control", "public, max-age=0, must-revalidate");
+    const ifNoneMatch = String(req.headers["if-none-match"] || "");
+    const matches = ifNoneMatch.split(",").some((candidate) => {
+      const tag = candidate.trim().replace(/^W\//, "");
+      return tag === "*" || tag === etag;
+    });
+    if (matches && (req.method === "GET" || req.method === "HEAD")) {
+      res.writeHead(304, { etag, "cache-control": "public, max-age=0, must-revalidate",
+        vary: "Accept-Encoding" });
+      res.end();
       return;
     }
     send(res, 200, data, types[path.extname(requested).toLowerCase()] || "application/octet-stream");
