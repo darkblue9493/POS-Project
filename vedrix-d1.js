@@ -71,6 +71,33 @@ function rotate(state, now) {
   }
   return Object.keys(archive).length ? { state: {...state,...changes}, archive } : null;
 }
+function money(n){return "$"+(Number(n)||0).toFixed(2);}
+function buildReport(state, expiring, now){
+  const cutoff=now-15*86400000;
+  const recent=(state.orders||[]).filter(o=>Date.parse(o.createdAt)>=cutoff);
+  const sum=(list,k)=>list.reduce((a,o)=>a+(Number(o.totals?.[k])||0),0);
+  const days={};
+  for(const o of recent){const d=String(o.createdAt).slice(0,10);days[d]=(days[d]||0)+(Number(o.totals?.total)||0);}
+  const csv=["id,createdAt,subtotal,discount,tax,total",...recent.map(o=>[o.id,o.createdAt,o.totals?.subtotal||0,o.totals?.discount||0,o.totals?.tax||0,o.totals?.total||0].join(","))].join("\n");
+  const text=["Vedrix POS sales report (latest 15 days)","Generated: "+new Date(now).toISOString(),
+    "Receipts: "+recent.length,"Subtotal: "+money(sum(recent,"subtotal")),"Discount: "+money(sum(recent,"discount")),
+    "Tax: "+money(sum(recent,"tax")),"Total: "+money(sum(recent,"total")),"",
+    "Daily totals:",...Object.entries(days).sort().map(([d,v])=>d+": "+money(v)),"",
+    "Receipts older than 15 days deleted after this email: "+expiring.length+" ("+money(sum(expiring,"total"))+")",
+    "Products, inventory, stores and settings are preserved."].join("\n");
+  return {recent,expiring,text,csv,total:sum(recent,"total")};
+}
+async function sendReport(state, expiring, now, fetchImpl=fetch){
+  const key=process.env.RESEND_API_KEY, from=process.env.SALES_REPORT_FROM;
+  const to=process.env.SALES_REPORT_EMAIL_TO||"sr1088inc@yahoo.com";
+  if(!key||!from) return false;
+  const r=buildReport(state,expiring,now);
+  const res=await fetchImpl("https://api.resend.com/emails",{method:"POST",
+    headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},
+    body:JSON.stringify({from,to:[to],subject:"Vedrix POS 15-day sales report "+new Date(now).toISOString().slice(0,10),
+      text:r.text,attachments:[{filename:"vedrix-sales-15-days.csv",content:Buffer.from(r.csv).toString("base64")}]})});
+  return res.ok;
+}
 let cache, nextRotation = 0;
 async function write(state, expected, archive) {
   validate(state);
@@ -98,17 +125,24 @@ async function read(known) {
     const state=unpacked(row.payload);
     validate(state);
     if (now>=nextRotation) {
-      const change=rotate(state,now);
-      if (change) {
-        const revision=await write(change.state,row.revision,change.archive);
-        if (!revision) continue;
-        nextRotation=now+3600000;
-        return {state:change.state,revision};
-      }
       nextRotation=now+3600000;
+      const change=rotate(state,now);
+      const last=Date.parse(state.settings?.salesReportLastSentAt||"")||0;
+      if (now-last>=86400000) {
+        const expiring=change?.archive?.orders||[];
+        let sent=false;
+        try { sent=await sendReport(state,expiring,now); } catch { sent=false; }
+        if (sent) {
+          const nextState={...(change?change.state:state),
+            settings:{...(state.settings||{}),salesReportLastSentAt:new Date(now).toISOString()}};
+          const revision=await write(nextState,row.revision,null);
+          if (!revision) continue;
+          return {state:nextState,revision};
+        }
+      }
     }
     return {state,revision:row.revision};
   }
   throw failure("Register busy. Retry the same ticket.");
 }
-module.exports={read,write,importOnce,rotate};
+module.exports={read,write,importOnce,rotate,buildReport,sendReport};

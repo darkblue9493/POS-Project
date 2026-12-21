@@ -18,3 +18,17 @@ services:
         sync: false
       - key: BACK_OFFICE_PIN
         sync: false
+      - key: VEDRIX_BACKEND
+        sync: false
+      - key: CF_ACCOUNT_ID
+        sync: false
+      - key: CF_D1_DATABASE_ID
+        sync: false
+      - key: CF_D1_TOKEN
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: SALES_REPORT_FROM
+        sync: false
+      - key: SALES_REPORT_EMAIL_TO
+        value: sr1088inc@yahoo.com

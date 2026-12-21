@@ -20,10 +20,10 @@ test('D1 snapshot with SQLite and a simulated Cloudflare API', async t=>{
  const db=new DatabaseSync(':memory:');
  const original=global.fetch;
  t.after(()=>{global.fetch=original;db.close()});
- Object.assign(process.env,{CF_ACCOUNT_ID:'f'.repeat(32),CF_D1_DATABASE_ID:'00000000-0000-0000-0000-000000000000',CF_D1_TOKEN:'mock'});
+ Object.assign(process.env,{CF_ACCOUNT_ID:'f'.repeat(32),CF_D1_DATABASE_ID:'00000000-0000-0000-0000-000000000000',CF_D1_TOKEN:'mock',RESEND_API_KEY:'mock',SALES_REPORT_FROM:'pos@example.com'});
  let fail=false;
  global.fetch=async (url,opts)=>{
-  assert.match(url,/^https:\/\/api\.cloudflare\.com\/client\/v4\/accounts\//);
+  if(url==='https://api.resend.com/emails')return Response.json({id:'mock'}); assert.match(url,/^https:\/\/api\.cloudflare\.com\/client\/v4\/accounts\//);
   if(fail)return Response.json({success:false,errors:[{message:"do not disclose"}]},{status:429});
   const {sql,params}=JSON.parse(opts.body);
   return Response.json({success:true,result:[{success:true,results:db.prepare(sql).all(...params)}]});
@@ -41,9 +41,7 @@ test('D1 snapshot with SQLite and a simulated Cloudflare API', async t=>{
  assert.equal(state.waste.length,0);
  assert.deepEqual(state.items,sample.items);
  const archived=db.prepare('SELECT payload FROM vedrix_history').all();
- assert.equal(archived.length,1);
- const moved=JSON.parse(gunzipSync(Buffer.from(archived[0].payload,"base64")));
- assert.deepEqual(moved,{orders:[sample.orders[0]],coupons:[sample.coupons[0]],waste:sample.waste});
+ assert.equal(archived.length,0,'expired receipts deleted after email, not archived');
  assert.ok((await d1.read(revision)).unchanged);
  const first=await d1.read(); first.state.items[0].stock=0;
  assert.equal((await d1.read()).state.items[0].stock,29);
